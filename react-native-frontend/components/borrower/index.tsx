@@ -1,0 +1,683 @@
+// File: index.tsx
+
+import React, { useEffect, useState } from 'react'; 
+import { 
+    View, 
+    Text, 
+    StyleSheet, 
+    ScrollView, 
+    TouchableOpacity, 
+    Dimensions,
+    Platform,
+    StatusBar, 
+} from 'react-native';
+import MaterialIcons from 'react-native-vector-icons/MaterialIcons';
+import { Feather } from '@expo/vector-icons';
+import Toast from 'react-native-toast-message'; 
+import { useRouter } from 'expo-router'; 
+import ConsolidatedPaymentModal from '../ConsolidatedPaymentModal';
+import WithdrawalModal from '../WithdrawalModal'; 
+import {useAccount} from '../../hooks/useAccount';
+import { makeConsolidatedPayment, openCheckoutUrl } from '../../services/payments'; 
+
+// --- REMOVED: OVERLAP CONSTANTS ---
+const { width } = Dimensions.get('window');
+
+// --- REFINED ELEGANT THEME CONSTANTS ---
+const THEME_PRIMARY_DARK = '#1E3A8A'; // Deep Navy (New Header/Primary Color)
+const BACKGROUND_LIGHT = '#F4F7FB'; // Very Light Gray/Blue for Background
+const SURFACE_WHITE = '#FFFFFF'; // Card/Surface Background
+const TEXT_DARK = '#1F2937'; // Almost Black for Headings
+const TEXT_MUTED = '#6B7280'; // Medium Gray for Muted text
+const ACCENT_AMBER = '#FFC107'; // Warning/Late
+
+// --- TYPE DEFINITIONS (Unchanged) ---
+interface BorrowerLoanItem {
+    id: number;
+    title: string;
+    current_balance?: string;
+    next_repayment_amount?: string;
+    next_repayment_date?: string;
+    status?: 'Current' | 'Late' | 'Paid Off' | string;
+}
+
+interface BorrowerActivityItem {
+    id: number;
+    description: string;
+    type: string;
+    amount: string;
+    date: string;
+    icon: string;
+    iconColor: string;
+}
+interface User{
+    id:number;
+    name:string;
+    profile_type:string;
+}
+interface BorrowerDashboardProps {
+    summary: {
+        total_loan_balance: string;
+        withdrawable_balance: string; 
+        balance_change_percentage: number;
+        balance_change_direction: 'up' | 'down' | 'neutral';
+    };
+    loanPortfolio?: BorrowerLoanItem[];
+    repaymentHistory?: BorrowerActivityItem[];
+    user: User;
+}
+
+// --- UTILITIES (Unchanged) ---
+const formatCurrency = (amountString: string | undefined): string => {
+    if (!amountString) return 'MK 0.00';
+    const cleaned = String(amountString).replace(/[^0-9.]/g, '');
+    const n = Number(cleaned) || 0;
+    return `MK ${n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+};
+const formatCompactCurrency = (amountString: string | undefined): string => {
+    if (!amountString) return 'MK 0';
+    const cleaned = Number(String(amountString).replace(/[^0-9.]/g, '')) || 0; 
+    
+    if (cleaned >= 1000000000) return `MK ${(cleaned / 1000000000).toFixed(2)}B`;
+    if (cleaned >= 1000000) return `MK ${(cleaned / 1000000).toFixed(2)}M`;
+    
+    return `MK ${cleaned.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+};
+
+const parseNumber = (s?: string) => {
+    if (!s) return 0;
+    const cleaned = String(s).replace(/[^0-9.-]+/g, '');
+    const n = Number(cleaned);
+    return Number.isFinite(n) ? n : 0;
+};
+
+const getBalanceChangeColor = (direction: 'up' | 'down' | 'neutral') => {
+    if (direction === 'down') return THEME_PRIMARY_DARK; // Downward arrow is good for debt
+    if (direction === 'up') return TEXT_DARK;    // Upward arrow is bad for debt
+    return TEXT_MUTED;
+};
+
+const getBalanceChangeIcon = (direction: 'up' | 'down' | 'neutral') => {
+    if (direction === 'down') return 'arrow-downward';
+    if (direction === 'up') return 'arrow-upward';
+    return 'remove';
+};
+
+// --- BASE CARD COMPONENT (Unchanged) ---
+const BaseCard: React.FC<{children: React.ReactNode; onPress?: () => void; style?: object; }> = ({ children, onPress, style }) => {
+    const Wrapper = onPress ? TouchableOpacity : View;
+    return (
+        <Wrapper style={[styleBase.baseCard, style]} onPress={onPress} activeOpacity={onPress ? 0.8 : 1}>
+            {children}
+        </Wrapper>
+    );
+};
+
+
+// ==========================================================
+// BORROWER DASHBOARD COMPONENT
+// ==========================================================
+const BorrowerDashboard: React.FC<BorrowerDashboardProps> = ({
+    summary,
+    loanPortfolio,
+    repaymentHistory,
+    user,
+}) => {
+    const safeLoanPortfolio = loanPortfolio || [];
+    const safeRepaymentHistory = repaymentHistory || [];
+    const router = useRouter(); 
+
+    const [activeTab, setActiveTab] = React.useState<'myLoans' | 'repaymentHistory'>('myLoans');
+
+    // Consolidation modal state
+    const [modalVisible, setModalVisible] = React.useState(false);
+    const [consolidationItems, setConsolidationItems] = React.useState<BorrowerLoanItem[]>([]);
+    const [consolidationTotal, setConsolidationTotal] = React.useState<number>(0);
+
+    // Withdrawal Modal state
+    const [withdrawalModalVisible, setWithdrawalModalVisible] = React.useState(false);
+
+    const openConsolidation = () => {
+        const items = safeLoanPortfolio.filter(
+            (l) => l.next_repayment_amount && parseNumber(l.next_repayment_amount) > 0
+        );
+        if (items.length === 0) {
+            Toast.show({ type: 'info', text1: 'No Payments Due', text2: 'There are no upcoming repayments to consolidate.' });
+            return;
+        }
+        const total = items.reduce((s, it) => s + parseNumber(it.next_repayment_amount), 0);
+        setConsolidationItems(items);
+        setConsolidationTotal(total);
+        setModalVisible(true);
+    };
+
+    const handlePaymentSuccess = () => {
+        Toast.show({ type: 'success', text1: 'Repayment Successful', text2: 'Your loans have been successfully repaid.' });
+        setModalVisible(false);
+        // Add logic to refresh data here
+    };
+    
+    // Convert string balance to number for modal prop
+    const availableBalanceNumber = parseNumber(summary?.withdrawable_balance); 
+    const withdrawable_balance = summary?.withdrawable_balance || '0.00'; 
+    const { updateBalance } = useAccount(); 
+
+    // Function to handle balance update from the modal, then trigger history refresh
+    const handleWithdrawalSuccess = (newBalance: number) => {
+        updateBalance(String(newBalance)); 
+    };
+            
+    useEffect(() => {
+        updateBalance(withdrawable_balance);
+    }, [withdrawable_balance, updateBalance]);
+    
+    const handleMenuPress = () => router.push('/settings'); 
+    
+    const renderMyLoansTab = () => {
+        const LOAN_STATUS_COLORS: Record<string, string> = {
+            Current: THEME_PRIMARY_DARK, 
+            Late: ACCENT_AMBER,
+            'Paid Off': THEME_PRIMARY_DARK,
+        };
+
+        return (
+            <>
+                {/* Withdrawable Balance Action Card */}
+                <Text style={styleBase.sectionHeader}>Wallet & Actions</Text>
+                <BaseCard style={styles.withdrawableCard}>
+                    <View style={styles.withdrawableRow}>
+                        <View>
+                            <Text style={styles.withdrawableLabel}>Available for Withdrawal</Text>
+                            <Text style={styles.withdrawableValue}>{formatCompactCurrency(summary.withdrawable_balance)}</Text>
+                        </View>
+                        
+                        <TouchableOpacity 
+                            style={[
+                                styles.withdrawButton, 
+                                parseNumber(summary.withdrawable_balance) <= 0 && styles.withdrawButtonDisabled
+                            ]}
+                            onPress={() => setWithdrawalModalVisible(true)} 
+                            disabled={parseNumber(summary.withdrawable_balance) <= 0}
+                        >
+                            <Text style={styles.withdrawButtonText}>Withdraw</Text>
+                            <MaterialIcons name="chevron-right" size={20} color={SURFACE_WHITE} />
+                        </TouchableOpacity>
+                    </View>
+                </BaseCard>
+
+
+                <Text style={styleBase.sectionHeader}>Your Active Loans</Text>
+                {safeLoanPortfolio.length === 0 ? (
+                    <Text style={styleBase.noDataText}>You have no active loans with us.</Text>
+                ) : (
+                    safeLoanPortfolio.map((loan) => (
+                        <BaseCard key={loan.id} onPress={() => router.push(`/loan/${loan.id}`)} style={styles.loanCard}>
+                            <View style={styles.loanTextContent}>
+                                <Text style={styles.loanTitle}>{loan.title}</Text>
+                                <Text style={styles.loanSubtitle}>
+                                    Next Repayment: {loan.next_repayment_date || 'N/A'}
+                                </Text>
+                            </View>
+                            <View style={styles.loanStatusContainer}>
+                                <View style={[
+                                    styles.loanStatusPill, 
+                                    { backgroundColor: LOAN_STATUS_COLORS[loan.status || 'Current'] || THEME_PRIMARY_DARK }
+                                ]}>
+                                    <Text style={styles.loanStatusText}>
+                                        {loan.status?.toUpperCase() || 'CURRENT'}
+                                    </Text>
+                                </View>
+                                <Text style={styles.loanAmount}>
+                                    {formatCurrency(loan.next_repayment_amount)}
+                                </Text>
+                            </View>
+                        </BaseCard>
+                    ))
+                )}
+
+                <Text style={styleBase.sectionHeader}>Consolidate Payments</Text>
+
+                <TouchableOpacity 
+                    style={styles.makePaymentButton} 
+                    onPress={openConsolidation}
+                >
+                    <MaterialIcons name={'payment'} size={24} color={SURFACE_WHITE} />
+                    <Text style={styles.makePaymentButtonText}>
+                        Make a Consolidated Payment
+                    </Text>
+                </TouchableOpacity>
+
+                <ConsolidatedPaymentModal
+                    visible={modalVisible}
+                    items={consolidationItems.map((i) => ({
+                        id: i.id,
+                        title: i.title,
+                        amount: parseNumber(i.next_repayment_amount || '0'), 
+                    }))}
+                    totalAmount={consolidationTotal}
+                    onClose={() => setModalVisible(false)}
+                    onPaymentSuccess={handlePaymentSuccess} 
+                />
+            </>
+        );
+    };
+
+    const renderRepaymentHistoryTab = () => {
+        
+        return (
+            <View>
+                <Text style={styleBase.sectionHeader}>Recent Repayment History</Text>
+                {safeRepaymentHistory.length === 0 ? (
+                    <Text style={styleBase.noDataText}>No recent repayment transactions found.</Text>
+                ) : (
+                    safeRepaymentHistory.map((activity) => (
+                        <BaseCard key={activity.id} style={styles.activityCard}>
+                            <View style={[
+                                styles.activityIconContainer, 
+                                { backgroundColor: activity.iconColor + '15' || `${THEME_PRIMARY_DARK}15` }, 
+                            ]} >
+                                <MaterialIcons 
+                                    name={activity.icon as any} 
+                                    size={20} 
+                                    color={activity.iconColor || THEME_PRIMARY_DARK}
+                                />
+                            </View>
+                            <View style={styles.activityDescriptionContainer}>
+                                <Text style={styles.activityDescription} numberOfLines={1}>
+                                    {activity.description}
+                                </Text>
+                                <Text style={styles.activityType}>
+                                    {activity.type} - {activity.date}
+                                </Text>
+                            </View>
+                            <Text style={[styles.activityAmount, { 
+                                color: activity.type === 'Repayment' ? THEME_PRIMARY_DARK : TEXT_DARK 
+                            }]}>
+                                {activity.type === 'Repayment' ? '+' : '-'}
+                                {formatCurrency(activity.amount)}
+                            </Text>
+                        </BaseCard>
+                    ))
+                )}
+            </View>
+        );
+    };
+
+    return (
+        <View style={styleBase.mainContainer}>
+            <StatusBar barStyle="light-content" backgroundColor={THEME_PRIMARY_DARK} />
+            
+            {/* 1. FIXED NAV BAR (Deep Navy) - Text position adjusted here */}
+            <View style={styles.headerBar}>
+                <View style={styles.headerContentWrapper}> 
+                    {/* Left side: Greeting and Title */}
+                    <View>
+                        <Text style={styles.greetingText}>Hello, {user.name.split(' ')[0] || 'Borrower'}!</Text>
+                        <View style={styles.headerTitleContainer}>
+                            <MaterialIcons name="credit-card" size={24} color={SURFACE_WHITE} style={{ marginRight: 5}} /> 
+                            <Text style={styles.headerTitle}>Borrower Dashboard</Text>
+                        </View>
+                    </View>
+
+                    {/* Right side: Menu/Settings Icon */}
+                    <TouchableOpacity onPress={handleMenuPress} style={styles.headerIconRight}>
+                        <Feather name="settings" size={24} color={SURFACE_WHITE} />
+                    </TouchableOpacity>
+                </View>
+            </View>
+            
+            {/* 2. FIXED KEY METRIC BAR (White Background) */}
+            <View style={styles.fixedMetricBar}>
+                <Text style={styles.metricLabel}>Total Loan Balance</Text>
+                <Text style={styles.metricValue}>{formatCompactCurrency(summary.total_loan_balance)}</Text>
+                
+                {/* Balance Change Row moved here to be a fixed metric */}
+                <View style={styles.balanceChangeRow}>
+                    <View style={[
+                        styles.balanceChangeContainer, 
+                        { backgroundColor: getBalanceChangeColor(summary.balance_change_direction) + '20' }
+                    ]}>
+                        <MaterialIcons 
+                            name={getBalanceChangeIcon(summary.balance_change_direction)} 
+                            size={18} 
+                            color={getBalanceChangeColor(summary.balance_change_direction)} 
+                        />
+                        <Text style={[
+                            styles.balanceChangeText, 
+                            { color: getBalanceChangeColor(summary.balance_change_direction) },
+                        ]}
+                        >
+                            {summary.balance_change_percentage}% Last Month 
+                        </Text>
+                    </View>
+                </View>
+            </View>
+
+
+            <ScrollView 
+                style={styleBase.contentContainer}
+                contentContainerStyle={[styleBase.scrollViewContent, { paddingTop: 20 }]} 
+                showsVerticalScrollIndicator={false}
+            >
+                
+                {/* SEGMENTED CONTROL */}
+                <View style={styles.segmentedControlWrapper}>
+                    <View style={styleBase.segmentedControl}>
+                        <TouchableOpacity
+                            style={[styleBase.segmentButton, activeTab === 'myLoans' && styles.segmentButtonActive]}
+                            onPress={() => setActiveTab('myLoans')}
+                        >
+                            <Text style={[styleBase.segmentButtonText, activeTab === 'myLoans' && styles.segmentButtonTextActive]}>My Loans</Text>
+                        </TouchableOpacity>
+                        <TouchableOpacity
+                            style={[styleBase.segmentButton, activeTab === 'repaymentHistory' && styles.segmentButtonActive]}
+                            onPress={() => setActiveTab('repaymentHistory')}
+                        >
+                            <Text style={[styleBase.segmentButtonText, activeTab === 'repaymentHistory' && styles.segmentButtonTextActive]}>History</Text>
+                        </TouchableOpacity>
+                    </View>
+                </View>
+
+                {/* RENDER CONTENT BASED ON TAB */}
+                {activeTab === 'myLoans' ? renderMyLoansTab() : renderRepaymentHistoryTab()}
+                <View style={{ height: 30 }} />
+
+            </ScrollView>
+            
+            {/* WITHDRAWAL MODAL COMPONENT */}
+            <WithdrawalModal
+                visible={withdrawalModalVisible}
+                availableBalance={availableBalanceNumber}
+                onClose={(didComplete) => {
+                    setWithdrawalModalVisible(false);
+                    if (didComplete) { /* optional success toast */ }
+                }}
+                onWithdrawalSuccess={handleWithdrawalSuccess}
+            />
+            <Toast />
+        </View>
+    );
+};
+
+// --- STYLES ---
+const styleBase = StyleSheet.create({
+    mainContainer: { flex: 1, backgroundColor: BACKGROUND_LIGHT },
+    contentContainer: { flex: 1, position: 'relative' },
+    scrollViewContent: { paddingHorizontal: 0, paddingBottom: 20 },
+    sectionHeader: { 
+        fontSize: 18, 
+        fontWeight: '800',
+        color: TEXT_DARK, 
+        paddingHorizontal: 15, 
+        marginTop: 15,
+        marginBottom: 10 
+    },
+    noDataText: { 
+        textAlign: 'center', 
+        color: TEXT_MUTED,
+        paddingVertical: 20, 
+        fontSize: 14 
+    },
+    baseCard: {
+        backgroundColor: SURFACE_WHITE,
+        borderRadius: 12,
+        marginHorizontal: 15,
+        padding: 16,
+        marginBottom: 10,
+        elevation: 2,
+        shadowColor: '#000',
+        shadowOffset: { width: 0, height: 1 },
+        shadowOpacity: 0.05,
+        shadowRadius: 3,
+    },
+    segmentedControl: {
+        flexDirection: 'row',
+        backgroundColor: BACKGROUND_LIGHT,
+        borderRadius: 10,
+        padding: 4,
+        borderWidth: 1,
+        borderColor: '#E5E7EB',
+    },
+    segmentButton: {
+        flex: 1,
+        paddingVertical: 10,
+        borderRadius: 8,
+        alignItems: 'center',
+        justifyContent: 'center'
+    },
+    segmentButtonText: { fontSize: 15, fontWeight: '700', color: TEXT_MUTED },
+    segmentButtonTextActive: { color: SURFACE_WHITE },
+});
+
+// Specific styles for Borrower content
+const styles = StyleSheet.create({
+    // --- 1. FIXED NAV BAR (Deep Navy) ---
+    headerBar: {
+        height: 80,
+        backgroundColor: THEME_PRIMARY_DARK,
+        elevation: 4, 
+        zIndex: 10,
+    },
+    headerContentWrapper: { 
+        flexDirection: 'row',
+        justifyContent: 'space-between', 
+        alignItems: 'center',
+        paddingHorizontal: 20,
+        paddingTop: 25, // 🔑 Increased padding to push content down
+        paddingBottom: 10, // Added padding bottom to balance the height
+    },
+    greetingText: {
+        fontSize: 14,
+        color: 'rgba(255, 255, 255, 0.8)',
+        fontWeight: '500',
+    },
+    headerTitleContainer: { 
+        flexDirection: 'row',
+        alignItems: 'center',
+        marginTop: 2,
+    },
+    headerTitle: {
+        fontSize: 18,
+        fontWeight: '700',
+        color: SURFACE_WHITE,
+    },
+    headerIconRight: { 
+        padding: 5,
+    },
+
+    // --- 2. FIXED KEY METRIC BAR (White Background) ---
+    fixedMetricBar: {
+        paddingHorizontal: 20,
+        paddingVertical: 20,
+        backgroundColor: SURFACE_WHITE, 
+        borderBottomWidth: 1,
+        borderBottomColor: '#EAEAEA',
+        elevation: 2, 
+        zIndex: 5, 
+    },
+    metricLabel: {
+        fontSize: 13,
+        color: TEXT_MUTED,
+        fontWeight: '600',
+        marginBottom: 2,
+    },
+    metricValue: {
+        fontSize: 26, 
+        fontWeight: '900',
+        color: TEXT_DARK,
+        letterSpacing: 0.5, 
+    },
+    balanceChangeRow: {
+        flexDirection: 'row',
+        justifyContent: 'flex-start',
+        marginTop: 5,
+    },
+    balanceChangeContainer: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        borderRadius: 20,
+        paddingHorizontal: 8,
+        paddingVertical: 4,
+    },
+    balanceChangeText: {
+        fontSize: 12,
+        fontWeight: '600',
+        marginLeft: 4,
+    },
+    
+    // --- WITHDRAWABLE CARD (Now in ScrollView) ---
+    withdrawableCard: {
+        paddingVertical: 20,
+    },
+    withdrawableRow: {
+        flexDirection: 'row',
+        justifyContent: 'space-between',
+        alignItems: 'center',
+    },
+    withdrawableLabel: {
+        fontSize: 14,
+        color: TEXT_MUTED,
+        fontWeight: '500',
+    },
+    withdrawableValue: {
+        fontSize: 20,
+        fontWeight: '700',
+        color: THEME_PRIMARY_DARK,
+        marginTop: 4,
+    },
+    withdrawButton: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        backgroundColor: THEME_PRIMARY_DARK,
+        borderRadius: 20,
+        paddingVertical: 8,
+        paddingHorizontal: 15,
+        elevation: 1,
+    },
+    withdrawButtonDisabled: {
+        backgroundColor: TEXT_MUTED,
+        opacity: 0.8,
+    },
+    withdrawButtonText: {
+        color: SURFACE_WHITE,
+        fontSize: 14,
+        fontWeight: '600',
+        marginRight: 2,
+    },
+
+    // Segmented Control Wrapper
+    segmentedControlWrapper: { 
+        marginTop: 20, 
+        marginBottom: 15, 
+        marginHorizontal: 15, 
+    },
+    
+    // Segmented Control Colors
+    segmentButtonActive: {
+        backgroundColor: THEME_PRIMARY_DARK,
+        shadowColor: THEME_PRIMARY_DARK,
+        shadowOpacity: 0.2,
+        elevation: 3,
+    },
+
+    // Loan Card Styles
+    loanCard: {
+        flexDirection: 'row',
+        justifyContent: 'space-between',
+        alignItems: 'center',
+        paddingVertical: 15,
+    },
+    loanTextContent: {
+        flex: 1,
+        marginRight: 10,
+    },
+    loanTitle: {
+        fontSize: 16,
+        fontWeight: '700',
+        color: TEXT_DARK,
+    },
+    loanSubtitle: {
+        fontSize: 12,
+        color: TEXT_MUTED,
+        marginTop: 4,
+    },
+    loanStatusContainer: {
+        alignItems: 'flex-end',
+    },
+    loanStatusPill: {
+        borderRadius: 15,
+        paddingHorizontal: 8,
+        paddingVertical: 3,
+        marginBottom: 4,
+    },
+    loanStatusText: {
+        fontSize: 10,
+        fontWeight: '700',
+        color: SURFACE_WHITE,
+    },
+    loanAmount: {
+        fontSize: 16,
+        fontWeight: '800',
+        color: TEXT_DARK,
+    },
+    
+    // Make Payment Button
+    makePaymentButton: {
+        backgroundColor: THEME_PRIMARY_DARK,
+        borderRadius: 12,
+        paddingVertical: 15,
+        flexDirection: 'row',
+        alignItems: 'center',
+        justifyContent: 'center',
+        marginTop: 10,
+        marginBottom: 20,
+        marginHorizontal: 15,
+        elevation: 3,
+        shadowColor: THEME_PRIMARY_DARK,
+        shadowOffset: { width: 0, height: 2 },
+        shadowOpacity: 0.2,
+        shadowRadius: 3,
+    },
+    makePaymentButtonText: {
+        color: SURFACE_WHITE,
+        fontSize: 16,
+        fontWeight: '700',
+        marginLeft: 10, 
+    },
+
+    // Activity Card Styles
+    activityCard: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        paddingVertical: 10,
+    },
+    activityIconContainer: {
+        width: 38,
+        height: 38,
+        borderRadius: 19,
+        justifyContent: 'center',
+        alignItems: 'center',
+        marginRight: 12,
+    },
+    activityDescriptionContainer: {
+        flex: 1,
+        justifyContent: 'center',
+    },
+    activityDescription: {
+        fontSize: 15,
+        fontWeight: '600',
+        color: TEXT_DARK,
+    },
+    activityType: {
+        fontSize: 12,
+        color: TEXT_MUTED,
+        marginTop: 2,
+    },
+    activityAmount: {
+        fontSize: 15,
+        fontWeight: '700',
+        marginLeft: 10,
+    },
+});
+
+export default BorrowerDashboard;
